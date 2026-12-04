@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EarPods マイクモニタ</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font-family:"Yu Gothic UI","Hiragino Sans",system-ui,sans-serif; background:#101418; color:#e8edf2; }
+  main { max-width:980px; margin:0 auto; padding:20px 16px 32px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  p.note { color:#9fb0c0; font-size:13px; line-height:1.6; margin:4px 0 12px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:10px 0; }
+  button, select { font-size:14px; padding:8px 14px; border-radius:8px; border:1px solid #3a4654; background:#1c242e; color:#e8edf2; cursor:pointer; }
+  button.primary { background:#2563eb; border-color:#2563eb; color:#fff; font-weight:700; }
+  button:disabled { opacity:.45; cursor:default; }
+  canvas { display:block; width:100%; background:#0a0e12; border:1px solid #2a343f; border-radius:10px; }
+  #wave { height:180px; }
+  #history { height:160px; }
+  .label { font-size:12px; color:#9fb0c0; margin:14px 0 4px; letter-spacing:.04em; }
+  .meters { display:flex; gap:24px; flex-wrap:wrap; font-variant-numeric:tabular-nums; }
+  .meters b { font-size:22px; }
+  .bar-wrap { flex:1; min-width:220px; height:14px; background:#1c242e; border-radius:7px; overflow:hidden; }
+  #levelbar { height:100%; width:0%; background:linear-gradient(90deg,#22c55e,#eab308 70%,#ef4444); transition:width 40ms linear; }
+  #log { font-size:12px; color:#9fb0c0; white-space:pre-wrap; max-height:110px; overflow:auto; margin-top:8px; }
+  kbd { background:#1c242e; border:1px solid #3a4654; border-bottom-width:2px; border-radius:5px; padding:0 5px; font-size:12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>EarPods マイクモニタ</h1>
+  <p class="note">喋りながら EarPods のボタンを押しっぱなしにして、マイク信号がどう変わるかをリアルタイムで見るための道具。
+  エコーキャンセル・ノイズ抑制・自動ゲインは全部 OFF で取るので、AGC に誤魔化されず素の変化が見える。
+  中央ボタン＝ほぼ無音、音量ボタン＝プチッ＋音量低下、が波形とレベル履歴に出るはず。</p>
+
+  <div class="row">
+    <button id="start" class="primary">マイク開始</button>
+    <select id="device" title="マイク選択"></select>
+    <button id="mark" disabled>今の瞬間にマーカー ( <kbd>Space</kbd> )</button>
+    <button id="clear" disabled>履歴クリア</button>
+  </div>
+  <div class="row meters">
+    <div>現在レベル <b id="db">—</b> dBFS</div>
+    <div>ピーク <b id="peak">—</b> dBFS</div>
+    <div class="bar-wrap"><div id="levelbar"></div></div>
+  </div>
+
+  <div class="label">波形（いま）</div>
+  <canvas id="wave" width="940" height="180"></canvas>
+  <div class="label">レベル履歴（直近30秒 / 赤線はマーカー）— ボタンを押した区間はここに谷ができる</div>
+  <canvas id="history" width="940" height="160"></canvas>
+  <div id="log"></div>
+
+  <p class="note">使い方: ① EarPods を挿して「マイク開始」→ EarPods のマイクを選ぶ ② 一定の声で「あー」と言い続ける／数を数える
+  ③ そのまま中央ボタンを3秒押しっぱなし → 離す ④ 音量＋、音量−も同じように。谷の深さの違いを比べる。
+  Windows の「サウンド設定 → 入力 → 拡張／オーディオ拡張」が ON だと盛られることがあるので、気になるときは OFF に。</p>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let ctx, analyser, stream, rafId;
+let hist = [];           // {t, db}
+let markers = [];        // timestamps (performance.now base = startTime)
+let startTime = 0;
+let peakDb = -Infinity;
+const HIST_MS = 30000;
+
+function log(msg){
+  const el = $("log");
+  el.textContent = (new Date().toLocaleTimeString() + "  " + msg + "\n") + el.textContent;
+}
+
+async function listDevices(){
+  const devs = await navigator.mediaDevices.enumerateDevices();
+  const sel = $("device");
+  sel.innerHTML = "";
+  devs.filter(d => d.kind === "audioinput").forEach((d, i) => {
+    const o = document.createElement("option");
+    o.value = d.deviceId;
+    o.textContent = d.label || ("マイク " + (i + 1));
+    sel.appendChild(o);
+  });
+}
+
+async function start(){
+  if (stream) { stream.getTracks().forEach(t => t.stop()); cancelAnimationFrame(rafId); }
+  const deviceId = $("device").value;
+  const constraints = { audio: {
+    echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+    ...(deviceId ? { deviceId: { exact: deviceId } } : {})
+  }};
+  stream = await navigator.mediaDevices.getUserMedia(constraints);
+  if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  const src = ctx.createMediaStreamSource(stream);
+  analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  src.connect(analyser);
+  hist = []; markers = []; peakDb = -Infinity; startTime = performance.now();
+  $("mark").disabled = false; $("clear").disabled = false;
+  await listDevices();
+  if (deviceId) $("device").value = deviceId;
+  log("開始: " + (stream.getAudioTracks()[0].label || "マイク"));
+  draw();
+}
+
+function draw(){
+  rafId = requestAnimationFrame(draw);
+  if (!analyser) return;
+  const buf = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(buf);
+  let sum = 0, peak = 0;
+  for (const v of buf) { sum += v * v; peak = Math.max(peak, Math.abs(v)); }
+  const rms = Math.sqrt(sum / buf.length);
+  const db = 20 * Math.log10(rms + 1e-9);
+  const pdb = 20 * Math.log10(peak + 1e-9);
+  peakDb = Math.max(peakDb, pdb);
+  $("db").textContent = db.toFixed(1);
+  $("peak").textContent = peakDb.toFixed(1);
+  $("levelbar").style.width = Math.max(0, Math.min(100, (db + 70) / 70 * 100)) + "%";
+
+  const now = performance.now() - startTime;
+  hist.push({ t: now, db });
+  while (hist.length && hist[0].t < now - HIST_MS) hist.shift();
+  markers = markers.filter(m => m > now - HIST_MS);
+
+  // waveform
+  const wc = $("wave"), w = wc.getContext("2d");
+  w.clearRect(0, 0, wc.width, wc.height);
+  w.strokeStyle = "#2a343f"; w.beginPath(); w.moveTo(0, wc.height/2); w.lineTo(wc.width, wc.height/2); w.stroke();
+  w.strokeStyle = "#4ade80"; w.lineWidth = 1.6; w.beginPath();
+  for (let i = 0; i < buf.length; i++) {
+    const x = i / buf.length * wc.width, y = wc.height/2 + buf[i] * wc.height * 0.48;
+    i === 0 ? w.moveTo(x, y) : w.lineTo(x, y);
+  }
+  w.stroke();
+
+  // history
+  const hc = $("history"), h = hc.getContext("2d");
+  h.clearRect(0, 0, hc.width, hc.height);
+  const dbToY = v => hc.height - Math.max(0, Math.min(1, (v + 80) / 80)) * (hc.height - 8) - 4;
+  h.strokeStyle = "#2a343f";
+  [-20, -40, -60].forEach(v => { h.beginPath(); h.moveTo(0, dbToY(v)); h.lineTo(hc.width, dbToY(v)); h.stroke();
+    h.fillStyle = "#5b6b7d"; h.font = "11px sans-serif"; h.fillText(v + " dB", 4, dbToY(v) - 3); });
+  h.strokeStyle = "#38bdf8"; h.lineWidth = 1.6; h.beginPath();
+  hist.forEach((p, i) => {
+    const x = hc.width - (now - p.t) / HIST_MS * hc.width, y = dbToY(p.db);
+    i === 0 ? h.moveTo(x, y) : h.lineTo(x, y);
+  });
+  h.stroke();
+  h.strokeStyle = "#ef4444"; h.lineWidth = 1.4;
+  markers.forEach(m => {
+    const x = hc.width - (now - m) / HIST_MS * hc.width;
+    h.beginPath(); h.moveTo(x, 0); h.lineTo(x, hc.height); h.stroke();
+  });
+}
+
+$("start").addEventListener("click", () => start().catch(e => log("エラー: " + e.message)));
+$("device").addEventListener("change", () => { if (stream) start().catch(e => log("エラー: " + e.message)); });
+$("mark").addEventListener("click", () => { markers.push(performance.now() - startTime); log("マーカー"); });
+$("clear").addEventListener("click", () => { hist = []; markers = []; peakDb = -Infinity; });
+window.addEventListener("keydown", e => {
+  if (e.code === "Space" && stream && e.target === document.body) {
+    e.preventDefault(); markers.push(performance.now() - startTime); log("マーカー");
+  }
+});
+if (!window.isSecureContext) log("注意: マイクは https か localhost か file:// で開いたときだけ使えます");
+listDevices().catch(() => {});
+</script>
+</body>
+</html>
